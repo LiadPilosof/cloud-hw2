@@ -1,0 +1,64 @@
+services:
+  mongo-users:            # shared by register and trainer (different collections)
+    image: mongo:latest
+    restart: always
+    volumes:
+      - mongo_users_data:/data/db
+
+  mongo-schedule:         # used by the schedule service
+    image: mongo:latest
+    restart: always
+    volumes:
+      - mongo_schedule_data:/data/db
+
+  register:
+    build: ./register
+    environment:
+      MONGO_URI: "mongodb://mongo-users:27017/"
+    ports:
+      - "5001:8000"       # host:container
+    restart: always
+    depends_on:
+      - mongo-users
+
+  trainer:
+    build: ./trainer
+    environment:
+      MONGO_URI: "mongodb://mongo-users:27017/"
+      REGISTER_URL: "http://register:8000"
+    expose:
+      - "8000"            # no host port: reached through NGINX or by schedule
+    restart: always
+    depends_on:
+      - mongo-users
+      - register
+
+  schedule:
+    build: ./schedule
+    env_file:
+      - .env              # NINJA_API_KEY, never hardcoded
+    environment:
+      MONGO_URI: "mongodb://mongo-schedule:27017/"
+      REGISTER_URL: "http://register:8000"
+      TRAINER_URL: "http://trainer:8000"
+    ports:
+      - "5003:8080"       # host:container
+    restart: always
+    depends_on:
+      - mongo-schedule
+      - register
+      - trainer
+
+  nginx:                  # reverse proxy, image from DockerHub
+    build: ./nginx
+    ports:
+      - "80:80"           # host:container
+    restart: always
+    depends_on:
+      - register
+      - schedule
+      - trainer
+
+volumes:
+  mongo_users_data:
+  mongo_schedule_data:
