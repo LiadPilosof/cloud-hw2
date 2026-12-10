@@ -49,6 +49,22 @@ services:
       - register
       - trainer
 
+  schedule2:              # second instance, for load balancing; only NGINX reaches it
+    build: ./schedule
+    env_file:
+      - .env
+    environment:
+      MONGO_URI: "mongodb://mongo-schedule:27017/"
+      REGISTER_URL: "http://register:8000"
+      TRAINER_URL: "http://trainer:8000"
+    expose:
+      - "8080"            # container port only, no host port
+    restart: always
+    depends_on:
+      - mongo-schedule
+      - register
+      - trainer
+
   nginx:                  # reverse proxy, image from DockerHub
     build: ./nginx
     ports:
@@ -57,6 +73,7 @@ services:
     depends_on:
       - register
       - schedule
+      - schedule2
       - trainer
 
 volumes:
