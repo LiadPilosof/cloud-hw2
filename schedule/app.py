@@ -19,12 +19,13 @@ TRAINER_URL = os.environ.get("TRAINER_URL", "http://trainer:8000")
 client = pymongo.MongoClient(os.environ.get("MONGO_URI", "mongodb://mongo-schedule:27017/"))
 db = client["schedule_db"]
 exercises = db["exercises"]        # {_id: exercise-code, exercise-code, name, type, muscle-group, difficulty, active}
-appointments = db["appointments"]  # {user-id, appt-id, exercise-code, date, period, trainer-id}
+appointments = db["appointments"]  # {user-id, appt-id, exercise-code, date, period, trainer-id, slot}
 counters = db["counters"]          # {_id: "prefix:<abc>" | "appt:<user-id>", seq}
 
 START_DATE = datetime(2026, 11, 15)
 END_DATE = datetime(2026, 12, 15)
 VALID_PERIODS = ["morning", "afternoon", "evening"]
+MAX_ACTIVE_APPTS = 3
 EXERCISE_FIELDS = ["name", "type", "muscle-group", "difficulty", "exercise-code"]
 
 
@@ -35,6 +36,12 @@ def init_db():
             appointments.create_index([("user-id", 1), ("appt-id", 1)], unique=True)
             appointments.create_index([("exercise-code", 1), ("date", 1), ("period", 1)], unique=True)
             appointments.create_index([("user-id", 1), ("date", 1), ("period", 1)], unique=True)
+            # Each active appointment holds one of the user's slots 1..3, so the database itself
+            # refuses a 4th even when requests race. Partial: documents without a slot are ignored.
+            appointments.create_index(
+                [("user-id", 1), ("slot", 1)], unique=True, name="user_slot",
+                partialFilterExpression={"slot": {"$exists": True}},
+            )
             return
         except PyMongoError as e:
             # depends_on does not wait until Mongo is ready to accept connections
@@ -64,6 +71,10 @@ def error(message, code):
 def unavailable():
     # Slide 16: a booking that cannot be made returns 422 with the single field availability=false
     return jsonify({"availability": False}), 422
+
+
+def too_many_appts():
+    return error(f"User cannot have more than {MAX_ACTIVE_APPTS} active appointments", 422)
 
 
 def call_with_retry(method, url, **kwargs):
@@ -204,6 +215,14 @@ def release_trainer(trainer_id, date):
         raise TrainerDown()
 
 
+def give_back_trainer(trainer_id, date):
+    """Undo a trainer booking after the appointment itself could not be saved."""
+    try:
+        release_trainer(trainer_id, date)
+    except TrainerDown:
+        print(f"could not release trainer {trainer_id} on {date}", flush=True)
+
+
 @app.errorhandler(404)
 @app.errorhandler(405)
 def json_http_error(err):
@@ -340,9 +359,10 @@ def schedule_appointment(user_id, exercise_code):
     if err:
         return err
 
-    # Active = not cancelled, whether or not the date has passed
-    if appointments.count_documents({"user-id": uid}) >= 3:
-        return error("User cannot have more than 3 active appointments", 422)
+    # Active = not cancelled, whether or not the date has passed. Quick check before booking a
+    # trainer; the user_slot index below is what enforces it when requests race.
+    if appointments.count_documents({"user-id": uid}) >= MAX_ACTIVE_APPTS:
+        return too_many_appts()
 
     period, err = choose_period(uid, exercise_code, date, requested_period)
     if err:
@@ -363,17 +383,22 @@ def schedule_appointment(user_id, exercise_code):
         "period": period,
         "trainer-id": trainer_id,
     }
-    try:
-        appointments.insert_one(appt)
-    except DuplicateKeyError:
-        # The other schedule instance took this slot at the same moment: give the trainer's date back
+    for slot in range(1, MAX_ACTIVE_APPTS + 1):
+        appt["slot"] = slot
+        appt.pop("_id", None)   # insert_one sets _id even when the insert fails
         try:
-            release_trainer(trainer_id, date)
-        except TrainerDown:
-            pass
-        return unavailable()
+            appointments.insert_one(appt)
+            return jsonify(appt_json(appt, with_availability=True)), 201
+        except DuplicateKeyError as e:
+            if "user_slot" in str(e):
+                continue   # this slot is held by another active appointment: try the next one
+            # The other schedule instance took this date/period at the same moment
+            give_back_trainer(trainer_id, date)
+            return unavailable()
 
-    return jsonify(appt_json(appt, with_availability=True)), 201
+    # All 3 slots held: a racing request booked the user's 3rd appointment first
+    give_back_trainer(trainer_id, date)
+    return too_many_appts()
 
 
 # ==========================================
@@ -440,10 +465,7 @@ def update_appointment(user_id, appt_id):
     except DuplicateKeyError:
         # Slot taken by the other instance in the meantime: undo the new booking
         if new_date != old_date:
-            try:
-                release_trainer(trainer_id, new_date)
-            except TrainerDown:
-                pass
+            give_back_trainer(trainer_id, new_date)
         return unavailable()
 
     if new_date != old_date:
